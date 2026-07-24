@@ -2,13 +2,17 @@ package gateway
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/a2asrv"
 
 	gatewayconfig "trustmesh/src/trustmesh/config"
+	"trustmesh/src/trustmesh/identity"
 	"trustmesh/src/trustmesh/models"
 )
 
@@ -172,6 +176,98 @@ func TestGatewayDoesNotForwardSensitiveMetadata(t *testing.T) {
 	}
 }
 
+func TestGatewayCertificateAuthenticationSucceedsBeforeAuthorization(t *testing.T) {
+	fake := &fakeRemoteClient{
+		result: newDownstreamTask(a2a.TaskStateCompleted, "ok", map[string]any{
+			"decision": "allow",
+			"reason":   "salary_query_allowed",
+		}),
+	}
+	service, certPEM := newCertificateTestService(t, fake)
+
+	task := sendSalaryQueryWithCertificate(t, service, "E1001", certPEM, nil)
+
+	if task.Status.State != a2a.TaskStateCompleted {
+		t.Fatalf("expected completed task, got %s: %s", task.Status.State, statusText(task))
+	}
+	if len(fake.calls) != 1 {
+		t.Fatalf("expected one remote call, got %d", len(fake.calls))
+	}
+	if got := stringMeta(task.Status.Message.Metadata, "reason"); got != "salary_query_allowed" {
+		t.Fatalf("unexpected reason: %s", got)
+	}
+}
+
+func TestGatewayCertificateAuthenticationRejectsMissingCertificate(t *testing.T) {
+	fake := &fakeRemoteClient{
+		result: newDownstreamTask(a2a.TaskStateCompleted, "should not be used", nil),
+	}
+	service, _ := newCertificateTestService(t, fake)
+
+	task := sendSalaryQueryWithContext(t, context.Background(), service, "E1001", nil)
+
+	if task.Status.State != a2a.TaskStateFailed {
+		t.Fatalf("expected failed task, got %s", task.Status.State)
+	}
+	if got := stringMeta(task.Status.Message.Metadata, "reason"); got != identity.ReasonCertificateRequired {
+		t.Fatalf("unexpected reason: %s", got)
+	}
+	if len(fake.calls) != 0 {
+		t.Fatalf("expected no remote calls, got %d", len(fake.calls))
+	}
+	logs := service.Authz.AuditLogs()
+	if len(logs) != 1 || logs[0].Reason != identity.ReasonCertificateRequired {
+		t.Fatalf("expected certificate failure audit, got %#v", logs)
+	}
+}
+
+func TestGatewayCertificateAuthenticationRejectsMismatchedCertificate(t *testing.T) {
+	fake := &fakeRemoteClient{
+		result: newDownstreamTask(a2a.TaskStateCompleted, "should not be used", nil),
+	}
+	service, _ := newCertificateTestService(t, fake)
+	agent2Summary, err := service.IdentityCenter.IssueAgent(models.AgentFinance, identity.IssueOptions{})
+	if err != nil {
+		t.Fatalf("IssueAgent(agent2) error = %v", err)
+	}
+	certPEM, err := os.ReadFile(agent2Summary.CertificatePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	task := sendSalaryQueryWithCertificate(t, service, "E1001", certPEM, nil)
+
+	if task.Status.State != a2a.TaskStateFailed {
+		t.Fatalf("expected failed task, got %s", task.Status.State)
+	}
+	if got := stringMeta(task.Status.Message.Metadata, "reason"); got != identity.ReasonCertificateSubjectMismatch {
+		t.Fatalf("unexpected reason: %s", got)
+	}
+	if len(fake.calls) != 0 {
+		t.Fatalf("expected no remote calls, got %d", len(fake.calls))
+	}
+}
+
+func TestGatewayAuthorizationStillRequiredAfterCertificateSuccess(t *testing.T) {
+	fake := &fakeRemoteClient{
+		result: newDownstreamTask(a2a.TaskStateCompleted, "should not be used", nil),
+	}
+	service, certPEM := newCertificateTestService(t, fake)
+	service.Authz.ReplacePermissions(nil)
+
+	task := sendSalaryQueryWithCertificate(t, service, "E1001", certPEM, nil)
+
+	if task.Status.State != a2a.TaskStateFailed {
+		t.Fatalf("expected failed task, got %s", task.Status.State)
+	}
+	if got := stringMeta(task.Status.Message.Metadata, "reason"); got != "agent_access_denied" {
+		t.Fatalf("unexpected reason: %s", got)
+	}
+	if len(fake.calls) != 0 {
+		t.Fatalf("expected authorization denial before remote call, got %d calls", len(fake.calls))
+	}
+}
+
 func newTestService(fake *fakeRemoteClient) *Service {
 	config := gatewayconfig.DefaultGatewayConfig("http://127.0.0.1:8080")
 	config.Agent1URL = "http://127.0.0.1:19001"
@@ -179,7 +275,59 @@ func newTestService(fake *fakeRemoteClient) *Service {
 	return NewServiceWithClient(config, fake)
 }
 
+func newCertificateTestService(t *testing.T, fake *fakeRemoteClient) (*Service, []byte) {
+	t.Helper()
+	config := gatewayconfig.DefaultGatewayConfig("http://127.0.0.1:8080")
+	config.Agent1URL = "http://127.0.0.1:19001"
+	config.Agent2URL = "http://127.0.0.1:19002"
+	config.PKIStorePath = t.TempDir()
+	config.RequireCertificateAuth = true
+	service := NewServiceWithClient(config, fake)
+	if _, err := service.IdentityCenter.InitCA(identity.InitCAOptions{}); err != nil {
+		t.Fatalf("InitCA() error = %v", err)
+	}
+	if _, err := service.IdentityCenter.RegisterAgent(identity.AgentRecord{
+		AgentID:    models.AgentResearch,
+		AgentName:  "研发部门 Agent1",
+		Department: "研发部",
+		EmployeeID: "E1001",
+		Status:     identity.AgentStatusActive,
+	}, identity.RegisterAgentOptions{}); err != nil {
+		t.Fatalf("RegisterAgent(agent1) error = %v", err)
+	}
+	if _, err := service.IdentityCenter.RegisterAgent(identity.AgentRecord{
+		AgentID:    models.AgentFinance,
+		AgentName:  "财务部门 Agent2",
+		Department: "财务部",
+		Status:     identity.AgentStatusActive,
+	}, identity.RegisterAgentOptions{}); err != nil {
+		t.Fatalf("RegisterAgent(agent2) error = %v", err)
+	}
+	summary, err := service.IdentityCenter.IssueAgent(models.AgentResearch, identity.IssueOptions{})
+	if err != nil {
+		t.Fatalf("IssueAgent(agent1) error = %v", err)
+	}
+	certPEM, err := os.ReadFile(summary.CertificatePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return service, certPEM
+}
+
 func sendSalaryQuery(t *testing.T, service *Service, targetEmployeeID string, extraMetadata map[string]any) *a2a.Task {
+	t.Helper()
+	return sendSalaryQueryWithContext(t, context.Background(), service, targetEmployeeID, extraMetadata)
+}
+
+func sendSalaryQueryWithCertificate(t *testing.T, service *Service, targetEmployeeID string, certPEM []byte, extraMetadata map[string]any) *a2a.Task {
+	t.Helper()
+	ctx, _ := a2asrv.NewCallContext(context.Background(), a2asrv.NewServiceParams(map[string][]string{
+		identity.AgentCertificateHeader: {base64.StdEncoding.EncodeToString(certPEM)},
+	}))
+	return sendSalaryQueryWithContext(t, ctx, service, targetEmployeeID, extraMetadata)
+}
+
+func sendSalaryQueryWithContext(t *testing.T, ctx context.Context, service *Service, targetEmployeeID string, extraMetadata map[string]any) *a2a.Task {
 	t.Helper()
 
 	metadata := map[string]any{
@@ -193,7 +341,7 @@ func sendSalaryQuery(t *testing.T, service *Service, targetEmployeeID string, ex
 		metadata[k] = v
 	}
 
-	result, err := service.ResearchHandler.SendMessage(context.Background(), &a2a.SendMessageRequest{
+	result, err := service.ResearchHandler.SendMessage(ctx, &a2a.SendMessageRequest{
 		Message:  a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("查询我的工资")),
 		Metadata: metadata,
 	})

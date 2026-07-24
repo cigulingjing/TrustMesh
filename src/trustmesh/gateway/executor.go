@@ -11,18 +11,23 @@ import (
 
 	a2aadapters "trustmesh/src/trustmesh/a2a"
 	"trustmesh/src/trustmesh/authorization"
+	"trustmesh/src/trustmesh/identity"
 	"trustmesh/src/trustmesh/models"
 )
 
 type GatewayRoute struct {
-	PublicAgentID        string
-	RemoteAgentID        string
-	RemoteURL            string
-	DefaultSourceAgentID string
-	TargetAgentID        string
-	TargetTool           string
-	Action               string
-	AllowSourceOverride  bool
+	PublicAgentID            string
+	RemoteAgentID            string
+	RemoteURL                string
+	DefaultSourceAgentID     string
+	TargetAgentID            string
+	TargetTool               string
+	Action                   string
+	AllowSourceOverride      bool
+	RequireCertificateAuth   bool
+	CertificateAuthenticator interface {
+		VerifyCertificatePEM([]byte, string) identity.VerificationResult
+	}
 }
 
 type GatewayExecutor struct {
@@ -59,6 +64,9 @@ func (e *GatewayExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorC
 		}
 
 		request := e.gatewayRequest(execCtx)
+		if !e.authenticateCertificateIfRequired(yield, execCtx, request) {
+			return
+		}
 		allowed, reason := e.authz.AuthorizeAgentAccess(request.SourceAgentID, request.TargetAgentID, request.Action)
 		if !allowed {
 			e.recordAudit(execCtx, request, "deny", reason)
@@ -127,10 +135,12 @@ type gatewayRequest struct {
 	TargetEmployeeID string
 	Action           string
 	Metadata         map[string]any
+	CertificatePEM   []byte
 }
 
 func (e *GatewayExecutor) gatewayRequest(execCtx *a2asrv.ExecutorContext) gatewayRequest {
-	incoming := safeMetadata(mergedMetadata(execCtx))
+	rawMetadata := mergedMetadata(execCtx)
+	incoming := safeMetadata(rawMetadata)
 	sourceAgentID := e.route.DefaultSourceAgentID
 	if e.route.AllowSourceOverride {
 		if value := stringMeta(incoming, "source_agent_id"); value != "" {
@@ -168,7 +178,36 @@ func (e *GatewayExecutor) gatewayRequest(execCtx *a2asrv.ExecutorContext) gatewa
 		TargetEmployeeID: targetEmployeeID,
 		Action:           action,
 		Metadata:         metadata,
+		CertificatePEM:   certificatePEM(execCtx, rawMetadata),
 	}
+}
+
+func (e *GatewayExecutor) authenticateCertificateIfRequired(
+	yield func(a2a.Event, error) bool,
+	execCtx *a2asrv.ExecutorContext,
+	request gatewayRequest,
+) bool {
+	if !e.route.RequireCertificateAuth {
+		return true
+	}
+	if e.route.CertificateAuthenticator == nil {
+		e.recordAudit(execCtx, request, "deny", identity.ReasonCANotInitialized)
+		yieldStatus(yield, execCtx, a2a.TaskStateFailed, "网关拒绝请求："+identity.ReasonCANotInitialized, map[string]any{
+			"decision": "deny",
+			"reason":   identity.ReasonCANotInitialized,
+		})
+		return false
+	}
+	result := e.route.CertificateAuthenticator.VerifyCertificatePEM(request.CertificatePEM, request.SourceAgentID)
+	if !result.Valid {
+		e.recordAudit(execCtx, request, "deny", result.Reason)
+		yieldStatus(yield, execCtx, a2a.TaskStateFailed, "网关拒绝请求："+result.Reason, map[string]any{
+			"decision": "deny",
+			"reason":   result.Reason,
+		})
+		return false
+	}
+	return true
 }
 
 func outboundRequest(execCtx *a2asrv.ExecutorContext, request gatewayRequest) *a2a.SendMessageRequest {
@@ -303,6 +342,26 @@ func mergedMetadata(execCtx *a2asrv.ExecutorContext) map[string]any {
 	return meta
 }
 
+func certificatePEM(execCtx *a2asrv.ExecutorContext, metadata map[string]any) []byte {
+	if execCtx != nil && execCtx.ServiceParams != nil {
+		if values, ok := execCtx.ServiceParams.Get(identity.AgentCertificateHeader); ok {
+			for _, value := range values {
+				if pem := identity.CertificatePEMFromCarrier(value); len(pem) > 0 {
+					return pem
+				}
+			}
+		}
+	}
+	for _, key := range []string{identity.MetadataAgentCertificatePEM, identity.MetadataAgentCertificate} {
+		if value := stringMeta(metadata, key); value != "" {
+			if pem := identity.CertificatePEMFromCarrier(value); len(pem) > 0 {
+				return pem
+			}
+		}
+	}
+	return nil
+}
+
 func firstText(message *a2a.Message) string {
 	if message == nil {
 		return ""
@@ -359,6 +418,9 @@ func isSensitiveMetadataKey(key string) bool {
 		"token",
 		"password",
 		"credential",
+		"certificate",
+		"cert_pem",
+		"pem",
 	} {
 		if strings.Contains(normalized, fragment) {
 			return true

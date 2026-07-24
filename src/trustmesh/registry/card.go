@@ -59,3 +59,29 @@ func NewFinanceAgentCard(baseURL string) *a2a.AgentCard {
 		},
 	}
 }
+
+// NewIdentityCenterAgentCard 创建身份认证中心的 A2A 入网接口 Agent Card。
+func NewIdentityCenterAgentCard(baseURL string) *a2a.AgentCard {
+	return &a2a.AgentCard{
+		Name:               "TrustMesh 身份认证中心",
+		Description:        "为加入平台的 Agent 注册身份、生成密钥对并签发本地证书。",
+		Version:            "0.1.0",
+		DefaultInputModes:  []string{textPlain},
+		DefaultOutputModes: []string{textPlain},
+		Capabilities:       a2a.AgentCapabilities{Streaming: false, ExtendedAgentCard: false},
+		SupportedInterfaces: []*a2a.AgentInterface{
+			a2a.NewAgentInterface(baseURL+"/agents/"+models.AgentIdentityCenter, a2a.TransportProtocolJSONRPC),
+		},
+		Skills: []a2a.AgentSkill{
+			{
+				ID:          models.ToolAgentEnrollment,
+				Name:        "Agent 入网签发",
+				Description: "接收 Agent 入网申请，返回新生成的私钥和 CA 签名证书。",
+				InputModes:  []string{textPlain},
+				OutputModes: []string{textPlain},
+				Tags:        []string{"identity", "pki", "agent-enrollment"},
+				Examples:    []string{"申请 Agent 入网证书"},
+			},
+		},
+	}
+}

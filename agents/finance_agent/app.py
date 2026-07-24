@@ -61,6 +61,7 @@ class FinanceAgentExecutor(AgentExecutor):
     def __init__(self, config_path: str = "configs/config.yaml"):
         self.adk_agent = create_adk_agent(config_path)
 
+    # 具体的执行逻辑，Agent接收到请求后执行
     async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
         await event_queue.enqueue_event(new_task_from_user_message(context.message))
         updater = TaskUpdater(event_queue, context.task_id, context.context_id)

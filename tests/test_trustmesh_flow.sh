@@ -5,6 +5,7 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 LOG_DIR="${TMPDIR:-/tmp}/trustmesh-flow-test.$$"
 RUN_LIVE_A2A="${RUN_LIVE_A2A:-0}"
 RUN_ADK_AGENT_A2A="${RUN_ADK_AGENT_A2A:-0}"
+RUN_CERT_A2A="${RUN_CERT_A2A:-0}"
 
 cd "$ROOT_DIR"
 mkdir -p "$LOG_DIR"
@@ -84,16 +85,27 @@ run_static_checks() {
   require_file "README.md"
   require_file "cmd/trustmesh/main.go"
   require_file "cmd/demo-client/main.go"
+  require_file "cmd/identity-center/main.go"
   require_file "src/trustmesh/gateway/server.go"
   require_file "src/trustmesh/authorization/authz.go"
+  require_file "src/trustmesh/identity/pki.go"
   require_file "agents/research_agent/app.py"
   require_file "agents/finance_agent/app.py"
   require_file "agents/requester_agent/app.py"
   require_file "tests/unit/python/test_agent1.py"
   require_file "tests/e2e/smoke-self.sh"
+  require_file "tests/e2e/smoke-cert-self.sh"
+  require_file "tests/e2e/smoke-identity-center.sh"
+  require_file "tests/e2e/smoke-identity-rpc-enrollment.sh"
 
   echo "[static] Running Go tests"
   go test ./...
+
+  echo "[static] Running identity-center smoke"
+  tests/e2e/smoke-identity-center.sh
+
+  echo "[static] Running identity-center A2A enrollment smoke"
+  tests/e2e/smoke-identity-rpc-enrollment.sh
 
   echo "[static] Running Python tests"
   .venv/bin/python -m unittest discover -s tests/unit/python
@@ -174,10 +186,58 @@ run_adk_agent_a2a_checks() {
   assert_contains "$denied_output" "salary_query_limited_to_self"
 }
 
+# run_certificate_a2a_checks 启用网关证书认证并验证 demo-client 携带 Agent 证书的请求。
+run_certificate_a2a_checks() {
+  if [[ "$LIVE_STACK_STARTED" == "1" ]]; then
+    echo "RUN_CERT_A2A=1 cannot share an already-started live stack; run it without RUN_LIVE_A2A/RUN_ADK_AGENT_A2A." >&2
+    exit 1
+  fi
+
+  local pki_store="$LOG_DIR/pki"
+  echo "[cert-a2a] Preparing temporary PKI store"
+  go run ./cmd/identity-center init-ca --store "$pki_store" >/dev/null
+  go run ./cmd/identity-center issue-agent \
+    --store "$pki_store" \
+    --agent-id agent1 \
+    --agent-name "研发部门 Agent1" \
+    --department "研发部" \
+    --employee-id E1001 >/dev/null
+  go run ./cmd/identity-center issue-agent \
+    --store "$pki_store" \
+    --agent-id agent2 \
+    --agent-name "财务部门 Agent2" \
+    --department "财务部" >/dev/null
+
+  echo "[cert-a2a] Starting Python Agent2"
+  start_service "cert-agent2" deploy/scripts/run-agent2.sh
+  wait_http "http://127.0.0.1:9002/.well-known/agent-card.json" "Agent2"
+
+  echo "[cert-a2a] Starting Python Agent1"
+  start_service "cert-agent1" deploy/scripts/run-agent1.sh
+  wait_http "http://127.0.0.1:9001/.well-known/agent-card.json" "Agent1"
+
+  echo "[cert-a2a] Starting Go Gateway with certificate authentication"
+  start_service "cert-gateway" env PKI_STORE="$pki_store" REQUIRE_AGENT_CERT=1 deploy/scripts/run-gateway.sh
+  wait_http "http://127.0.0.1:8080/healthz" "Go Gateway"
+  LIVE_STACK_STARTED=1
+
+  echo "[cert-a2a] Testing certificate-authenticated E1001 -> E1001 allow path"
+  local cert_output
+  cert_output="$(PKI_STORE="$pki_store" tests/e2e/smoke-cert-self.sh)"
+  assert_contains "$cert_output" "TASK_STATE_COMPLETED"
+  assert_contains "$cert_output" '"decision": "allow"'
+  assert_contains "$cert_output" "工资汇总"
+}
+
 require_command go
 require_command curl
 require_command setsid
 require_file ".venv/bin/python"
+
+if [[ "$RUN_CERT_A2A" == "1" && ( "$RUN_LIVE_A2A" == "1" || "$RUN_ADK_AGENT_A2A" == "1" ) ]]; then
+  echo "RUN_CERT_A2A=1 starts a certificate-authenticated live stack; run it separately from RUN_LIVE_A2A/RUN_ADK_AGENT_A2A." >&2
+  exit 1
+fi
 
 run_static_checks
 
@@ -191,6 +251,12 @@ if [[ "$RUN_ADK_AGENT_A2A" == "1" ]]; then
   run_adk_agent_a2a_checks
 else
   echo "Skipping ADK requester Agent A2A checks. Run with RUN_ADK_AGENT_A2A=1 to start the live stack and send A2A via Python SDK."
+fi
+
+if [[ "$RUN_CERT_A2A" == "1" ]]; then
+  run_certificate_a2a_checks
+else
+  echo "Skipping certificate-authenticated A2A checks. Run with RUN_CERT_A2A=1 to start the live stack with Agent certificate authentication."
 fi
 
 echo "TrustMesh flow test completed."

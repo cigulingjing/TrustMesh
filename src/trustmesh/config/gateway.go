@@ -10,23 +10,27 @@ const (
 	DefaultAgent1URL       = "http://127.0.0.1:9001"
 	DefaultAgent2URL       = "http://127.0.0.1:9002"
 	DefaultGatewayHTTPPort = 8080
+	DefaultPKIStorePath    = "certs/development"
 )
 
 // GatewayConfig 保存 Go Gateway 的本地运行配置。
 type GatewayConfig struct {
-	BaseURL     string
-	Agent1URL   string
-	Agent2URL   string
-	HTTPTimeout time.Duration
+	BaseURL                string
+	Agent1URL              string
+	Agent2URL              string
+	HTTPTimeout            time.Duration
+	RequireCertificateAuth bool
+	PKIStorePath           string
 }
 
 // DefaultGatewayConfig 返回本地路径验证使用的默认网关配置。
 func DefaultGatewayConfig(baseURL string) GatewayConfig {
 	return GatewayConfig{
-		BaseURL:     baseURL,
-		Agent1URL:   DefaultAgent1URL,
-		Agent2URL:   DefaultAgent2URL,
-		HTTPTimeout: 10 * time.Second,
+		BaseURL:      baseURL,
+		Agent1URL:    DefaultAgent1URL,
+		Agent2URL:    DefaultAgent2URL,
+		HTTPTimeout:  10 * time.Second,
+		PKIStorePath: DefaultPKIStorePath,
 	}
 }
 
@@ -40,6 +44,9 @@ func (c GatewayConfig) Normalized() GatewayConfig {
 	}
 	if c.HTTPTimeout <= 0 {
 		c.HTTPTimeout = 10 * time.Second
+	}
+	if c.PKIStorePath == "" {
+		c.PKIStorePath = DefaultPKIStorePath
 	}
 	return c
 }

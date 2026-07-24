@@ -45,9 +45,25 @@ The system SHALL issue an Agent key pair and an X.509 certificate signed by the 
 - **WHEN** the system issues an Agent certificate
 - **THEN** the certificate does not contain target Agent permissions, target tool permissions, salary data permissions, or policy decisions
 
-#### Scenario: Agent private key is local-only
-- **WHEN** the system writes the Agent key pair
-- **THEN** the Agent private key is written only to local PKI storage and is not returned in HTTP responses, Agent Cards, audit logs, or model-visible prompts
+#### Scenario: Agent private key is returned only by enrollment RPC
+- **WHEN** an Agent joins the platform through the identity-center enrollment RPC
+- **THEN** the system returns the newly generated Agent private key and signed certificate to the requesting Agent
+- **AND** ordinary management endpoints, Agent Cards, audit logs, and model-visible prompts do not expose private key material
+
+### Requirement: Agent enrolls through identity-center RPC
+The system SHALL expose an A2A JSON-RPC enrollment interface so a joining Agent can request identity material from the identity center.
+
+#### Scenario: Agent requests enrollment through A2A
+- **WHEN** a joining Agent sends an A2A `SendMessage` request to the identity-center endpoint with AgentID, Agent name, department, optional employee binding, and enrollment operation metadata
+- **THEN** the identity center registers the Agent identity, generates an Agent key pair, signs an X.509 certificate with the local CA, stores the issuance record, and returns the Agent private key PEM plus certificate PEM in the A2A response
+
+#### Scenario: Enrollment RPC requires identity fields
+- **WHEN** the enrollment RPC request omits AgentID, Agent name, or department
+- **THEN** the identity center rejects the request before issuing key material
+
+#### Scenario: Enrollment certificate can authenticate later requests
+- **WHEN** an Agent receives a key/certificate bundle from the enrollment RPC
+- **THEN** the returned certificate verifies successfully for that AgentID and can be used by the gateway certificate-authenticated request path
 
 ### Requirement: Identity center verifies Agent certificates
 The system SHALL verify Agent certificates before the gateway accepts a certificate-backed Agent identity.
@@ -107,4 +123,4 @@ The system SHALL keep generated private keys and sensitive PKI material out of r
 
 #### Scenario: Logs and responses redact sensitive material
 - **WHEN** identity center commands, gateway endpoints, or tests display PKI results
-- **THEN** they display only non-sensitive summaries and do not print PEM private key blocks
+- **THEN** they display only non-sensitive summaries and do not print PEM private key blocks, except the explicit Agent enrollment RPC response consumed by the joining Agent

@@ -9,6 +9,7 @@ TrustMesh 是一个面向企业数据隔离智能体协作平台的路径验证�
 - Python Agent2：运行在 `127.0.0.1:9002`，财务部门 Agent，封装工资查询工具和本人数据访问规则。
 - Python Agent1：运行在 `127.0.0.1:9001`，研发部门 Agent，通过 A2A 调用 Agent2。
 - Go Gateway：运行在 `127.0.0.1:8080`，统一外部入口，负责 Agent 注册表、网关层授权、A2A 路由和审计日志。
+- Identity Center：由 Go Gateway 内置暴露在 `/agents/identity-center`，作为 A2A JSON-RPC Agent 处理 Agent 入网、密钥生成和证书签发。
 
 Python 服务使用 Python 3.14 和当前根目录 `.venv`。Go Gateway 使用 `github.com/a2aproject/a2a-go/v2` 提供 A2A JSON-RPC client/server 能力。
 
@@ -18,10 +19,12 @@ Python 服务使用 Python 3.14 和当前根目录 `.venv`。Go Gateway 使用 `
 cmd/
   trustmesh/              Go Gateway 启动入口
   demo-client/            最小 A2A smoke 客户端
+  identity-center/        本地 PKI 身份中心 CLI
 src/trustmesh/
   gateway/                Go Gateway 请求入口、路由、授权编排和远端 A2A 转发
   registry/               Agent Card 和 Agent 注册发现输出
   authorization/          权限模型、授权中心和审计记录
+  identity/               本地 CA、Agent 注册、证书签发、证书验证和撤销
   a2a/                    Go 侧 A2A client adapter
   config/                 Go Gateway 配置模型
   models/                 Go 公共数据模型和常量
@@ -95,6 +98,77 @@ RUN_ADK_AGENT_A2A=1 tests/test_trustmesh_flow.sh
 
 该模式会验证 `E1001 -> E1001` 允许路径和 `E1001 -> E1002` 拒绝路径。脚本会从 `configs/config.yaml` 读取 `deepseekApiKey` 注入本地模型环境变量，但测试输出不会打印密钥或原始配置。
 
+## 身份中心和证书
+
+初始化本地演示 CA：
+
+```bash
+deploy/scripts/init-demo-ca.sh
+```
+
+为 Agent1 和 Agent2 注册身份并签发本地证书：
+
+```bash
+deploy/scripts/issue-demo-agent-certs.sh
+```
+
+Agent 也可以通过身份中心 A2A RPC 主动申请入网材料。先启动网关：
+
+```bash
+PKI_STORE=certs/development deploy/scripts/run-gateway.sh
+```
+
+然后调用入网 RPC，并把返回的私钥和证书保存到本地文件：
+
+```bash
+go run ./cmd/demo-client \
+  --mode enroll-agent \
+  --agent-id agent9 \
+  --agent-name "测试 Agent9" \
+  --department "测试部" \
+  --employee-id E9009 \
+  --key-out /tmp/trustmesh-agent9/agent.key.pem \
+  --cert-out /tmp/trustmesh-agent9/agent.cert.pem
+```
+
+这条路径实际调用：
+
+```text
+demo-client -> Go Gateway /agents/identity-center -> identity-center A2A executor -> 本地 CA 签发 -> 返回 private_key_pem + certificate_pem
+```
+
+查看 Agent1 的证书摘要：
+
+```bash
+go run ./cmd/identity-center show-agent --agent-id agent1
+```
+
+校验证书：
+
+```bash
+go run ./cmd/identity-center verify-agent \
+  --agent-id agent1 \
+  --cert certs/development/agents/agent1/agent.cert.pem
+```
+
+证书只绑定 Agent 身份，不携带 `query_salary`、目标 Agent、工资数据范围或策略结果。业务权限仍由 Go Gateway 中的授权中心基于 AgentID 和权限表判定。
+
+开启证书认证的 A2A smoke 流程：
+
+```bash
+deploy/scripts/run-agent2.sh
+deploy/scripts/run-agent1.sh
+REQUIRE_AGENT_CERT=1 deploy/scripts/run-gateway.sh
+```
+
+然后执行：
+
+```bash
+tests/e2e/smoke-cert-self.sh
+```
+
+这条链路会把 Agent1 证书附加到 demo-client 请求中，网关先验证证书身份，再执行授权中心判断和 A2A 路由。
+
 ## 拒绝路径测试
 
 验证研发人员 `E1001` 查询他人 `E1002` 工资会被拒绝：
@@ -116,10 +190,19 @@ GET  /healthz
 GET  /registry/agents
 GET  /agents/agent1/.well-known/agent-card.json
 GET  /agents/agent2/.well-known/agent-card.json
+GET  /agents/identity-center/.well-known/agent-card.json
 POST /agents/agent1
 POST /agents/agent2
+POST /agents/identity-center
 GET  /audit/logs
+POST /identity/ca/init
+POST /identity/agents
+POST /identity/agents/{agent_id}/certificate
+GET  /identity/agents/{agent_id}/certificate
+POST /identity/verify
 ```
+
+`/identity/*` 是本地路径验证管理接口，仅允许 loopback 本地访问；进入生产形态前必须增加操作员认证和访问控制。
 
 ## Secret-Safe 检查
 
@@ -127,6 +210,13 @@ GET  /audit/logs
 
 ```bash
 tests/e2e/check-secret-safe.sh
+```
+
+身份中心 CLI 输出和 smoke 测试只展示证书摘要，不打印 PEM 私钥：
+
+```bash
+tests/e2e/smoke-identity-center.sh
+tests/e2e/smoke-identity-rpc-enrollment.sh
 ```
 
 ## 单元测试
@@ -141,3 +231,5 @@ go test ./...
 `configs/config.yaml` 只用于本地运行时读取，不能提交到仓库，也不能复制到大模型提示词、Agent Card、审计日志、OpenSpec 文档或 HTTP 响应中。
 
 私钥、API key、token、password、credential 等敏感值只应留在本地配置文件中。
+
+`certs/development/`、`*.key.pem` 和其他私钥文件已在 `.gitignore` 中忽略。Agent 入网 RPC 会按当前原型验证要求把新生成的 Agent 私钥和证书返回给调用方；除此之外，私钥不得进入普通 HTTP 管理响应、Agent Card、审计日志或模型可见上下文。

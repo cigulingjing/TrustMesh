@@ -8,7 +8,7 @@ TrustMesh 当前已经完成三服务 A2A 路径验证：Go Gateway 作为统一
 
 - 一周内完成路径验证，避免引入复杂基础设施。
 - 使用 Go 标准库优先，不引入外部 CA 服务。
-- 私钥、CA key、Agent key 和 DeepSeek key 都是敏感材料，不得进入日志、Agent Card、OpenSpec 示例、HTTP 响应或模型提示词。
+- 私钥、CA key、Agent key 和 DeepSeek key 都是敏感材料。Agent 入网 RPC 为了验证入网链路会返回 Agent 私钥和证书；除此之外，不得进入日志、Agent Card、OpenSpec 示例、普通管理接口响应或模型提示词。
 - 当前 `configs/config.yaml` 仍是本地密钥配置，不读取到设计或实现输出中。
 
 ## Goals / Non-Goals
@@ -18,6 +18,7 @@ TrustMesh 当前已经完成三服务 A2A 路径验证：Go Gateway 作为统一
 - 提供本地 CA 初始化能力，生成 CA 私钥和 CA 证书。
 - 提供 Agent 注册能力，记录 AgentID、名称、部门、员工绑定、状态等身份信息。
 - 为新 Agent 生成密钥对并签发 X.509 证书。
+- 暴露身份中心 A2A JSON-RPC 入网接口，让 Agent 可以主动申请私钥和签名证书。
 - 在证书 Subject 或 Extension 中绑定 AgentID，使网关可以校验证书身份。
 - 提供证书验证能力，包括 CA 链、有效期、AgentID 绑定和证书状态。
 - 将证书校验接入 Go 网关，在权限授权前先完成身份认证。
@@ -77,13 +78,32 @@ certs/development/
   issued-certs.json
 ```
 
-`certs/development/` 应加入 `.gitignore`。HTTP 响应和审计日志只返回证书摘要、序列号、有效期、指纹和 AgentID，不返回私钥内容。
+`certs/development/` 应加入 `.gitignore`。普通 HTTP 管理接口和审计日志只返回证书摘要、序列号、有效期、指纹和 AgentID，不返回私钥内容。Agent 入网 A2A RPC 是当前原型的明确例外，它会把新签发的 Agent 私钥和证书返回给调用方。
 
 Alternative considered: 直接使用数据库存储。数据库更接近后续生产形态，但本次路径验证更需要可检查、可删除、可脚本化的本地文件。
 
-### Decision 4: Provide minimal CLI first, optional HTTP admin endpoint second
+### Decision 4: Provide an A2A enrollment RPC for Agent join
 
-优先新增一个 Go CLI 入口，例如 `cmd/identity-center`，支持：
+身份中心在 Go Gateway 中作为平台内置 Agent 暴露，例如：
+
+```text
+GET  /agents/identity-center/.well-known/agent-card.json
+POST /agents/identity-center
+```
+
+新 Agent 通过 A2A `SendMessage` 调用该 JSON-RPC 入口，metadata 携带 `operation=enroll_agent`、AgentID、名称、部门、员工绑定等申请信息。身份中心注册 Agent 身份、生成 ECDSA P-256 私钥、使用本地 CA 签发证书，并在 A2A 响应 metadata 中返回：
+
+```text
+private_key_pem
+certificate_pem
+certificate summary
+```
+
+Alternative considered: 只由平台操作员通过 CLI 预置 Agent 证书。这个方式可以生成材料，但没有体现“Agent 入网时主动向身份认证中心申请”的协作过程，因此不能完整验证当前课题链路。
+
+### Decision 5: Keep CLI and local HTTP admin as operator/debug surfaces
+
+保留 Go CLI 入口，例如 `cmd/identity-center`，支持：
 
 ```text
 init-ca
@@ -92,7 +112,7 @@ verify-agent --agent-id agent3 --cert certs/development/agents/agent3/agent.cert
 show-agent --agent-id agent3
 ```
 
-如实现时间允许，再在 Go Gateway 暴露本地管理接口，例如：
+同时在 Go Gateway 保留本地管理接口，例如：
 
 ```text
 POST /identity/agents
@@ -101,9 +121,9 @@ GET  /identity/agents/{agent_id}/certificate
 POST /identity/verify
 ```
 
-Alternative considered: 只做 HTTP API。CLI 更适合当前本地演示和脚本验证，并且避免在网关中马上暴露管理面。
+CLI 和 `/identity/*` 管理接口仍不返回私钥 PEM，只用于初始化 CA、查看摘要、验证证书和本地调试。
 
-### Decision 5: Gateway certificate verification is a pre-authorization step
+### Decision 6: Gateway certificate verification is a pre-authorization step
 
 Go Gateway 在处理 Agent 请求时增加身份认证步骤：
 
@@ -133,15 +153,16 @@ Alternative considered: 直接切换到 mTLS。mTLS 是更完整的传输层方�
 3. 新增 Agent 注册、密钥对生成和证书签发逻辑。
 4. 新增证书解析和验证逻辑。
 5. 新增 CLI 命令和最小 smoke 脚本。
-6. 将证书校验接入 Go Gateway 请求处理路径，初期通过配置开关启用。
-7. 更新 demo client 支持加载 Agent 证书并随请求发送身份材料。
-8. 更新 README 和系统分析文档。
+6. 在 Go Gateway 暴露身份中心 A2A JSON-RPC 入网接口。
+7. 将证书校验接入 Go Gateway 请求处理路径，初期通过配置开关启用。
+8. 更新 demo client 支持调用入网 RPC、保存返回的 key/cert，并随业务请求发送证书材料。
+9. 更新 README 和系统分析文档。
 
 Rollback strategy: 保留当前 AgentID metadata 授权路径和旧 smoke 脚本。若证书验证阻塞演示，可关闭网关证书必需开关，回退到现有 A2A 授权链路。
 
 ## Open Questions
 
-- Agent 证书应通过 A2A metadata 传递，还是通过 HTTP header 传递？建议初期使用 header，避免污染业务 metadata。
+- Agent 入网材料返回后，业务请求中的证书应通过 A2A metadata 传递，还是通过 HTTP header 传递？建议初期业务请求使用 header，避免污染业务 metadata。
 - 默认证书有效期采用多久？建议 demo 默认为 30 天，便于验证过期逻辑。
 - 证书中的 AgentID 使用 CommonName 还是自定义 Extension 作为权威来源？建议自定义 Extension 为权威来源，CommonName 用于可读展示。
 - 是否在本次实现 HTTP 管理接口？建议先完成 CLI 和网关验证，HTTP 管理接口作为可选任务。

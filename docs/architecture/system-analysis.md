@@ -14,6 +14,7 @@
 | --- | --- |
 | 研发人员 | 原始业务用户，发起工资查询请求 |
 | Go 平台网关 | 统一外部入口，负责 Agent 注册表、网关层授权、A2A 路由和审计日志 |
+| 身份认证中心 | 维护本地 CA、Agent 身份注册信息、证书签发记录和证书状态 |
 | 授权中心 | 根据 AgentID、目标 Agent、目标能力和 action 进行网关层授权判定 |
 | Agent1 | Python ADK 风格研发部门智能体，代表研发人员发起跨部门 A2A 请求 |
 | Agent2 | Python ADK 风格财务部门智能体，封装工资查询能力 |
@@ -38,14 +39,78 @@
 
 任一条件不满足时，请求失败并记录审计日志。
 
-## 四、流程图
+## 四、身份入网与证书签发
+
+身份认证中心采用本地演示 PKI：
+
+1. 初始化本地 CA，生成 `ca.key.pem` 和 `ca.cert.pem`；
+2. Agent 通过身份中心 A2A JSON-RPC 入口 `/agents/identity-center` 发起入网申请；
+3. 身份中心注册 Agent 身份记录，保存 AgentID、AgentName、Department、EmployeeID 和 Status；
+4. 为 active Agent 生成 ECDSA P-256 密钥对；
+5. 使用本地 CA 签发 X.509 Agent 证书；
+6. 在证书 Subject 和自定义 Extension 中绑定 AgentID；
+7. 将 Agent 私钥、Agent 证书、身份记录和签发记录保存到 `certs/development/`；
+8. A2A 入网 RPC 将新生成的 `private_key_pem` 和 `certificate_pem` 返回给申请 Agent；
+9. 证书状态保存在本地签发记录中，可标记为 revoked。
+
+证书内容只用于身份认证，不包含 `query_salary`、目标 Agent、工资数据范围或策略决策。权限变更不需要重新签发证书，仍由授权中心集中控制。
+
+当前实现同时提供身份中心 A2A RPC、`cmd/identity-center` CLI 和 `/identity/*` 本地 HTTP 管理接口。A2A RPC 用于体现 Agent 主动入网申请过程；CLI 和 HTTP 管理接口用于初始化 CA、调试和查看摘要。HTTP 管理接口只用于本地路径验证，仅允许 loopback 请求；进入生产环境前必须增加操作员认证、审计和访问控制。入网 RPC 返回私钥是当前原型为了验证路径的设计，生产化应改为 Agent 本地生成私钥并提交 CSR。
+
+```mermaid
+flowchart TD
+    OP[平台操作员] --> CA[identity-center init-ca<br/>初始化本地 CA]
+    CA --> CAF[certs/development/ca<br/>ca.key.pem<br/>ca.cert.pem]
+
+    AG[新 Agent] --> RPC[A2A SendMessage<br/>/agents/identity-center<br/>operation=enroll_agent]
+    RPC --> REG[身份中心注册 Agent 身份]
+    REG --> IDR[identity.json<br/>AgentID/Name/Department/EmployeeID/Status]
+    REG --> KP[生成 Agent 密钥对]
+    KP --> SIGN[本地 CA 签发 Agent 证书]
+    SIGN --> EXT[证书绑定 AgentID<br/>Subject CN + 自定义 Extension]
+    EXT --> STORE[certs/development/agents/agent_id<br/>agent.key.pem<br/>agent.cert.pem]
+    SIGN --> ISSUED[issued-certs.json<br/>serial/fingerprint/status]
+    STORE --> RET[RPC 响应返回<br/>private_key_pem<br/>certificate_pem]
+    RET --> AG
+```
+
+### Agent 入网时序
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant OP as 平台操作员
+    participant AG as 新 Agent
+    participant GW as Go Gateway
+    participant IC as 身份认证中心
+    participant CA as 本地 CA
+    participant FS as certs/development
+
+    OP->>IC: init-ca 初始化本地 CA
+    AG->>GW: A2A SendMessage /agents/identity-center<br/>operation=enroll_agent<br/>AgentID/Name/Department/EmployeeID
+    GW->>IC: 路由到 identity-center executor
+    IC->>FS: 保存 Agent 身份记录
+    IC->>IC: 生成 Agent ECDSA 私钥
+    IC->>CA: 使用 CA 私钥签发 X.509 证书
+    CA-->>IC: 返回签名证书
+    IC->>FS: 保存 agent.key.pem、agent.cert.pem、issued-certs.json
+    IC-->>GW: A2A TASK_STATE_COMPLETED<br/>private_key_pem + certificate_pem
+    GW-->>AG: 返回入网材料
+```
+
+## 五、流程图
 
 ```mermaid
 flowchart TD
     U[研发人员] --> C[客户端构造 A2A SendMessage<br/>source_agent_id=agent1<br/>source_employee_id=E1001<br/>target_employee_id=E1001 或 E1002<br/>action=query_salary]
     C --> GW[Go 平台网关<br/>/agents/agent1]
 
-    GW --> AC[授权中心<br/>校验 agent1 是否可访问 agent2/query_salary]
+    GW --> CERT{证书认证是否开启}
+    CERT -- 是 --> PKI[身份认证中心<br/>校验证书链/有效期/AgentID/状态]
+    PKI --> CERTOK{证书是否有效}
+    CERTOK -- 否 --> X0[网关返回失败<br/>记录认证失败审计]
+    CERT -- 否 --> AC
+    CERTOK -- 是 --> AC[授权中心<br/>校验 agent1 是否可访问 agent2/query_salary]
     AC --> GWD{网关层是否允许}
     GWD -- 否 --> X1[网关返回失败<br/>记录 deny 审计]
 
@@ -67,7 +132,7 @@ flowchart TD
     GWOK --> U
 ```
 
-## 五、时序图
+## 六、时序图
 
 ```mermaid
 sequenceDiagram
@@ -75,6 +140,7 @@ sequenceDiagram
     participant U as 研发人员
     participant C as 客户端
     participant GW as Go 平台网关
+    participant PKI as 身份认证中心
     participant AC as 授权中心
     participant A1 as Python Agent1
     participant A2 as Python Agent2
@@ -82,8 +148,21 @@ sequenceDiagram
     participant LOG as 审计日志
 
     U->>C: 发起工资查询
-    C->>GW: A2A SendMessage 到 /agents/agent1
+    C->>GW: A2A SendMessage 到 /agents/agent1<br/>可附带 Agent 证书
     GW->>GW: 提取 source_agent_id、source_employee_id、target_employee_id、action
+
+    opt 开启证书认证
+        GW->>PKI: 校验证书链、有效期、AgentID 绑定和证书状态
+        alt 证书无效
+            PKI-->>GW: deny
+            GW->>LOG: 记录认证失败原因
+            GW-->>C: TASK_STATE_FAILED
+            C-->>U: 返回身份认证失败
+        else 证书有效
+            PKI-->>GW: authenticated_agent=agent1
+        end
+    end
+
     GW->>AC: 校验 agent1 -> agent2 -> query_salary
 
     alt 网关层无权限
@@ -116,15 +195,19 @@ sequenceDiagram
     end
 ```
 
-## 六、验证目标
+## 七、验证目标
 
 通过该场景需要验证以下能力：
 
 1. Agent 可以基于身份信息进入统一网关；
-2. 权限由授权中心集中管理，而不是写入证书；
-3. Go 网关可以在远程 A2A 路由前完成确定性授权；
-4. Agent1 可以通过 A2A 调用 Agent2；
-5. Agent2 可以执行本人数据访问规则；
-6. 财务原始数据不进入 Go 网关；
-7. 成功访问、业务拒绝和下游失败均可被审计追踪；
-8. `configs/config.yaml` 中的私钥、API key、token 等敏感信息只在本地运行时读取，不进入提示词、Agent Card、审计日志或 HTTP 响应。
+2. 身份认证中心可以初始化本地 CA、注册 Agent、签发证书和验证证书；
+3. 证书只携带身份，不携带业务权限；
+4. 权限由授权中心集中管理，而不是写入证书；
+5. Go 网关可以在远程 A2A 路由前完成证书认证和确定性授权；
+6. Agent1 可以通过 A2A 调用 Agent2；
+7. Agent2 可以执行本人数据访问规则；
+8. 财务原始数据不进入 Go 网关；
+9. 成功访问、身份认证失败、业务拒绝和下游失败均可被审计追踪；
+10. `configs/config.yaml` 中的私钥、API key、token 等敏感信息只在本地运行时读取，不进入提示词、Agent Card、审计日志或 HTTP 响应。
+11. Agent 入网 RPC 可以返回新生成的 Agent 私钥和证书，用于验证“Agent 主动申请身份材料”的路径。
+12. 除入网 RPC 外，`certs/development/` 中的 CA 私钥和 Agent 私钥不进入普通 HTTP 管理响应、Agent Card、审计日志或模型可见上下文。
