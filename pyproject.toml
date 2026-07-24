@@ -1,0 +1,13 @@
+[project]
+name = "trustmesh"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "a2a-sdk>=1.1.2",
+    "fastapi>=0.139.2",
+    "google-adk>=2.5.0",
+    "httpx>=0.28.1",
+    "sse-starlette>=3.0.3",
+]

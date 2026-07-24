@@ -1,0 +1,61 @@
+package registry
+
+import (
+	"github.com/a2aproject/a2a-go/v2/a2a"
+
+	"trustmesh/src/trustmesh/models"
+)
+
+const textPlain = "text/plain"
+
+// NewResearchAgentCard 创建研发部门 Agent 的 Agent Card。
+func NewResearchAgentCard(baseURL string) *a2a.AgentCard {
+	return &a2a.AgentCard{
+		Name:               "Agent1 研发部门智能体",
+		Description:        "代表研发人员发起跨部门协作请求，并通过 A2A 调用财务 Agent。",
+		Version:            "0.1.0",
+		DefaultInputModes:  []string{textPlain},
+		DefaultOutputModes: []string{textPlain},
+		Capabilities:       a2a.AgentCapabilities{Streaming: false, ExtendedAgentCard: false},
+		SupportedInterfaces: []*a2a.AgentInterface{
+			a2a.NewAgentInterface(baseURL+"/agents/agent1", a2a.TransportProtocolJSONRPC),
+		},
+		Skills: []a2a.AgentSkill{
+			{
+				ID:          "query_own_salary",
+				Name:        "查询本人工资",
+				Description: "通过财务部门 Agent2 查询研发人员本人工资情况。",
+				InputModes:  []string{textPlain},
+				OutputModes: []string{textPlain},
+				Tags:        []string{"rd", "finance-collaboration", "a2a"},
+				Examples:    []string{"查询我的工资"},
+			},
+		},
+	}
+}
+
+// NewFinanceAgentCard 创建财务部门 Agent 的 Agent Card。
+func NewFinanceAgentCard(baseURL string) *a2a.AgentCard {
+	return &a2a.AgentCard{
+		Name:               "Agent2 财务部门智能体",
+		Description:        "封装财务部门工资查询能力，原始工资数据不离开财务域。",
+		Version:            "0.1.0",
+		DefaultInputModes:  []string{textPlain},
+		DefaultOutputModes: []string{textPlain},
+		Capabilities:       a2a.AgentCapabilities{Streaming: false, ExtendedAgentCard: false},
+		SupportedInterfaces: []*a2a.AgentInterface{
+			a2a.NewAgentInterface(baseURL+"/agents/agent2", a2a.TransportProtocolJSONRPC),
+		},
+		Skills: []a2a.AgentSkill{
+			{
+				ID:          models.ToolSalaryQuery,
+				Name:        "工资查询",
+				Description: "根据授权上下文查询员工本人工资汇总。",
+				InputModes:  []string{textPlain},
+				OutputModes: []string{textPlain},
+				Tags:        []string{"finance", "salary", "data-isolation"},
+				Examples:    []string{"查询我的工资", "查询 E1001 的工资"},
+			},
+		},
+	}
+}

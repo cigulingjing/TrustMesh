@@ -1,0 +1,21 @@
+# python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+/bin/
+*.test
+coverage.out
+
+# demo-client内容
+/demo-client
+
+
+# config
+configs/config.yaml
+certs/development/
+
+# key管理
+*.key.pem
+*.key

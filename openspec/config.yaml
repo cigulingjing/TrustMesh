@@ -1,0 +1,63 @@
+schema: spec-driven
+
+# Project context
+# 该内容会作为项目级上下文提供给 AI。
+context: |
+  文档统一使用中文编写。
+  技术术语、协议名称、框架名称、组件名称和代码标识符保留英文，
+  例如 A2A、PKI、Agent Card、WebSocket、RPC、LangGraph 和 Go Gateway。
+
+  文档应简洁、准确、结构清晰，避免冗长的背景介绍、重复论述和空泛描述。
+  优先说明需要解决的问题、设计方案、实现边界和具体工作内容。
+  除非确有必要，不要重复解释已经在其他文档中明确的内容。
+
+  提案名称和能力名称统一使用英文 kebab-case。
+
+  提案名称用于描述一次具体变更，应采用“动作 + 对象”的形式，
+  例如 add-agent-gateway、update-certificate-validation、
+  refactor-policy-engine、remove-legacy-auth。
+
+  能力名称用于描述系统长期具备的独立能力，应采用稳定的名词短语，
+  例如 agent-gateway、agent-identity、certificate-management、
+  access-control、policy-enforcement。
+
+  名称应简短、明确，并保持单一职责。
+  不要在名称中堆叠语言、框架、协议和实现细节，
+  除非这些内容本身就是该提案或能力的核心边界。
+
+# Per-artifact rules
+rules:
+  proposal:
+    - 简洁说明提案背景、目标、范围和预期变化
+    - 避免大段背景介绍和重复论述
+    - 明确说明本次提案不解决的内容
+    - 提案名称必须使用英文 kebab-case
+    - 提案名称采用“动作 + 对象”的形式
+    - 动作优先使用 add、update、refactor、remove 或 fix
+    - 一个提案名称只表达一个主要变更
+    - 提案名称通常控制在 2 至 4 个单词
+    - 不要在提案名称中堆叠非必要的技术实现细节
+
+  design:
+    - 重点描述架构设计、模块职责、数据流和关键技术决策
+    - 只记录影响实现的重要设计，不展开无关的通用技术介绍
+    - 对存在取舍的设计说明选择理由和替代方案
+    - 保持模块边界和术语使用一致
+
+  specs:
+    - Capability 名称必须使用英文 kebab-case
+    - Capability 名称采用名词或名词短语，不使用 add、update 等动作前缀
+    - Capability 名称应描述长期稳定的业务能力，而不是一次实现任务
+    - 每个 Capability 只表达一个独立能力
+    - Capability 名称通常控制在 1 至 3 个单词
+    - 不要使用过于宽泛的名称，例如 system、platform、service 或 core
+    - Requirement 必须明确、可验证、无歧义
+    - Scenario 应描述具体触发条件和预期结果
+    - 避免使用可能、适当、尽量等无法验证的模糊表达
+    - 每条 Requirement 只描述一个核心行为
+
+  tasks:
+    - 任务应按照实现顺序拆分
+    - 每个任务必须具有明确的实现目标和可验收结果
+    - 避免将多个独立功能合并为一个任务
+    - 不添加与当前提案无关的重构或优化任务
