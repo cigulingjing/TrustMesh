@@ -20,15 +20,17 @@ import (
 )
 
 type Service struct {
-	Config          config.GatewayConfig
-	Authz           *authorization.AuthorizationCenter
-	IdentityCenter  *identity.Center
-	IdentityCard    *a2a.AgentCard
-	ResearchCard    *a2a.AgentCard
-	FinanceCard     *a2a.AgentCard
-	IdentityHandler a2asrv.RequestHandler
-	ResearchHandler a2asrv.RequestHandler
-	FinanceHandler  a2asrv.RequestHandler
+	Config               config.GatewayConfig
+	Authz                *authorization.AuthorizationCenter
+	IdentityCenter       *identity.Center
+	IdentityCard         *a2a.AgentCard
+	AuthorizationCard    *a2a.AgentCard
+	ResearchCard         *a2a.AgentCard
+	FinanceCard          *a2a.AgentCard
+	IdentityHandler      a2asrv.RequestHandler
+	AuthorizationHandler a2asrv.RequestHandler
+	ResearchHandler      a2asrv.RequestHandler
+	FinanceHandler       a2asrv.RequestHandler
 }
 
 // NewService 使用默认本地配置创建 Go Gateway 服务。
@@ -48,9 +50,10 @@ func NewServiceWithClient(config config.GatewayConfig, remote a2aadapters.Client
 	if remote == nil {
 		remote = a2aadapters.NewRemoteClient(config.HTTPTimeout)
 	}
-	authz := authorization.NewDemoAuthorizationCenter()
+	authz := authorization.NewDemoAuthorizationCenterWithCredentialStore(authorization.CredentialStoreConfig{Root: config.AuthorizationStorePath})
 	identityCenter := identity.NewCenter(identity.StoreConfig{Root: config.PKIStorePath})
 	identityHandler := a2asrv.NewHandler(NewIdentityExecutor(identityCenter))
+	authorizationHandler := a2asrv.NewHandler(NewAuthorizationExecutor(authz, identityCenter))
 	researchHandler := a2asrv.NewHandler(NewGatewayExecutor(authz, remote, GatewayRoute{
 		PublicAgentID:            models.AgentResearch,
 		RemoteAgentID:            models.AgentResearch,
@@ -76,15 +79,17 @@ func NewServiceWithClient(config config.GatewayConfig, remote a2aadapters.Client
 	}))
 
 	return &Service{
-		Config:          config,
-		Authz:           authz,
-		IdentityCenter:  identityCenter,
-		IdentityCard:    registry.NewIdentityCenterAgentCard(config.BaseURL),
-		ResearchCard:    registry.NewResearchAgentCard(config.BaseURL),
-		FinanceCard:     registry.NewFinanceAgentCard(config.BaseURL),
-		IdentityHandler: identityHandler,
-		ResearchHandler: researchHandler,
-		FinanceHandler:  financeHandler,
+		Config:               config,
+		Authz:                authz,
+		IdentityCenter:       identityCenter,
+		IdentityCard:         registry.NewIdentityCenterAgentCard(config.BaseURL),
+		AuthorizationCard:    registry.NewAuthorizationCenterAgentCard(config.BaseURL),
+		ResearchCard:         registry.NewResearchAgentCard(config.BaseURL),
+		FinanceCard:          registry.NewFinanceAgentCard(config.BaseURL),
+		IdentityHandler:      identityHandler,
+		AuthorizationHandler: authorizationHandler,
+		ResearchHandler:      researchHandler,
+		FinanceHandler:       financeHandler,
 	}
 }
 
@@ -118,6 +123,12 @@ func (s *Service) Router() http.Handler {
 					"card":            s.IdentityCard,
 					"gateway_a2a_url": s.Config.GatewayAgentURL(models.AgentIdentityCenter),
 				},
+				{
+					"agent_id":        models.AgentAuthorizationCenter,
+					"identity":        map[string]string{"agent_id": models.AgentAuthorizationCenter, "department": "平台授权域"},
+					"card":            s.AuthorizationCard,
+					"gateway_a2a_url": s.Config.GatewayAgentURL(models.AgentAuthorizationCenter),
+				},
 			},
 		})
 	})
@@ -126,12 +137,15 @@ func (s *Service) Router() http.Handler {
 	})
 
 	s.registerIdentityAdminRoutes(mux)
+	s.registerAuthorizationRoutes(mux)
 
 	// URL绑定处理方法，类似router实现
 	mux.Handle("/agents/agent1/.well-known/agent-card.json", a2asrv.NewStaticAgentCardHandler(s.ResearchCard))
 	mux.Handle("/agents/agent2/.well-known/agent-card.json", a2asrv.NewStaticAgentCardHandler(s.FinanceCard))
 	mux.Handle("/agents/identity-center/.well-known/agent-card.json", a2asrv.NewStaticAgentCardHandler(s.IdentityCard))
+	mux.Handle("/agents/authorization-center/.well-known/agent-card.json", a2asrv.NewStaticAgentCardHandler(s.AuthorizationCard))
 	mux.Handle("/agents/identity-center", a2asrv.NewJSONRPCHandler(s.IdentityHandler))
+	mux.Handle("/agents/authorization-center", a2asrv.NewJSONRPCHandler(s.AuthorizationHandler))
 	mux.Handle("/agents/agent1", a2asrv.NewJSONRPCHandler(s.ResearchHandler))
 	mux.Handle("/agents/agent2", a2asrv.NewJSONRPCHandler(s.FinanceHandler))
 
@@ -144,6 +158,11 @@ func (s *Service) registerIdentityAdminRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /identity/agents/{agent_id}/certificate", localOnly(s.handleIdentityIssueAgentCertificate))
 	mux.HandleFunc("GET /identity/agents/{agent_id}/certificate", localOnly(s.handleIdentityShowAgentCertificate))
 	mux.HandleFunc("POST /identity/verify", localOnly(s.handleIdentityVerify))
+}
+
+func (s *Service) registerAuthorizationRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("POST /authorization/keys/init", localOnly(s.handleAuthorizationInitSigningKey))
+	mux.HandleFunc("GET /authorization/public-key", s.handleAuthorizationPublicKey)
 }
 
 func (s *Service) handleIdentityInitCA(w http.ResponseWriter, r *http.Request) {
@@ -215,6 +234,34 @@ func (s *Service) handleIdentityVerify(w http.ResponseWriter, r *http.Request) {
 		result = s.IdentityCenter.VerifyAgentCertificateFile(body.AgentID, body.CertificatePath)
 	}
 	writeJSON(w, result)
+}
+
+func (s *Service) handleAuthorizationInitSigningKey(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Force bool `json:"force"`
+	}
+	if !decodeOptionalJSON(w, r, &body) {
+		return
+	}
+	force := body.Force || boolQuery(r, "force")
+	info, err := s.Authz.InitSigningKey(authorization.InitSigningKeyOptions{Force: force})
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, info)
+}
+
+func (s *Service) handleAuthorizationPublicKey(w http.ResponseWriter, _ *http.Request) {
+	publicPEM, info, err := s.Authz.PublicSigningKeyPEM()
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, map[string]any{
+		"public_key_pem": string(publicPEM),
+		"key":            info,
+	})
 }
 
 func mustAgent(authz *authorization.AuthorizationCenter, agentID string) models.AgentIdentity {

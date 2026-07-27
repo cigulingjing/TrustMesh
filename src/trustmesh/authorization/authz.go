@@ -33,15 +33,21 @@ type AuditEntry struct {
 
 // AuthorizationCenter 保存演示环境中的 Agent 身份、权限和审计记录。
 type AuthorizationCenter struct {
-	mu          sync.RWMutex
-	agents      map[string]models.AgentIdentity
-	permissions []Permission
-	auditLogs   []AuditEntry
-	nextAuditID int
+	mu              sync.RWMutex
+	agents          map[string]models.AgentIdentity
+	permissions     []Permission
+	auditLogs       []AuditEntry
+	nextAuditID     int
+	credentialStore *CredentialStore
 }
 
 // NewDemoAuthorizationCenter 创建工资查询场景使用的演示授权中心。
 func NewDemoAuthorizationCenter() *AuthorizationCenter {
+	return NewDemoAuthorizationCenterWithCredentialStore(CredentialStoreConfig{})
+}
+
+// NewDemoAuthorizationCenterWithCredentialStore 创建带指定凭证密钥存储的演示授权中心。
+func NewDemoAuthorizationCenterWithCredentialStore(config CredentialStoreConfig) *AuthorizationCenter {
 	return &AuthorizationCenter{
 		agents: map[string]models.AgentIdentity{
 			"agent1": {
@@ -67,6 +73,7 @@ func NewDemoAuthorizationCenter() *AuthorizationCenter {
 				Effect:         "allow",
 			},
 		},
+		credentialStore: NewCredentialStore(config),
 	}
 }
 
@@ -102,6 +109,11 @@ func (c *AuthorizationCenter) AuditLogs() []AuditEntry {
 
 // AuthorizeAgentAccess 判断源 Agent 是否允许访问目标 Agent 的指定 action。
 func (c *AuthorizationCenter) AuthorizeAgentAccess(sourceAgentID, targetAgentID, action string) (bool, string) {
+	return c.AuthorizeAgentToolAccess(sourceAgentID, targetAgentID, "", action)
+}
+
+// AuthorizeAgentToolAccess 判断源 Agent 是否允许访问目标 Agent 的指定工具和 action。
+func (c *AuthorizationCenter) AuthorizeAgentToolAccess(sourceAgentID, targetAgentID, targetTool, action string) (bool, string) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
@@ -116,6 +128,7 @@ func (c *AuthorizationCenter) AuthorizeAgentAccess(sourceAgentID, targetAgentID,
 	for _, permission := range c.permissions {
 		if permission.SubjectAgentID == sourceAgentID &&
 			permission.TargetAgentID == targetAgentID &&
+			(targetTool == "" || permission.TargetTool == targetTool) &&
 			permission.Action == action &&
 			permission.Effect == "allow" &&
 			(permission.ExpiresAt.IsZero() || now.Before(permission.ExpiresAt)) {

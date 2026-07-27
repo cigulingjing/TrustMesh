@@ -3,34 +3,40 @@ package config
 import (
 	"time"
 
+	"trustmesh/src/trustmesh/authorization"
 	"trustmesh/src/trustmesh/models"
 )
 
 const (
-	DefaultAgent1URL       = "http://127.0.0.1:9001"
-	DefaultAgent2URL       = "http://127.0.0.1:9002"
-	DefaultGatewayHTTPPort = 8080
-	DefaultPKIStorePath    = "certs/development"
+	DefaultAgent1URL              = "http://127.0.0.1:9001"
+	DefaultAgent2URL              = "http://127.0.0.1:9002"
+	DefaultGatewayHTTPPort        = 8080
+	DefaultPKIStorePath           = "certs/development"
+	DefaultAuthorizationStorePath = authorization.DefaultCredentialStorePath
 )
 
 // GatewayConfig 保存 Go Gateway 的本地运行配置。
 type GatewayConfig struct {
-	BaseURL                string
-	Agent1URL              string
-	Agent2URL              string
-	HTTPTimeout            time.Duration
-	RequireCertificateAuth bool
-	PKIStorePath           string
+	BaseURL                        string
+	Agent1URL                      string
+	Agent2URL                      string
+	HTTPTimeout                    time.Duration
+	RequireCertificateAuth         bool
+	PKIStorePath                   string
+	AuthorizationStorePath         string
+	AuthorizationPublicKeyPath     string
+	RequireAuthorizationCredential bool
 }
 
 // DefaultGatewayConfig 返回本地路径验证使用的默认网关配置。
 func DefaultGatewayConfig(baseURL string) GatewayConfig {
 	return GatewayConfig{
-		BaseURL:      baseURL,
-		Agent1URL:    DefaultAgent1URL,
-		Agent2URL:    DefaultAgent2URL,
-		HTTPTimeout:  10 * time.Second,
-		PKIStorePath: DefaultPKIStorePath,
+		BaseURL:                baseURL,
+		Agent1URL:              DefaultAgent1URL,
+		Agent2URL:              DefaultAgent2URL,
+		HTTPTimeout:            10 * time.Second,
+		PKIStorePath:           DefaultPKIStorePath,
+		AuthorizationStorePath: DefaultAuthorizationStorePath,
 	}
 }
 
@@ -47,6 +53,12 @@ func (c GatewayConfig) Normalized() GatewayConfig {
 	}
 	if c.PKIStorePath == "" {
 		c.PKIStorePath = DefaultPKIStorePath
+	}
+	if c.AuthorizationStorePath == "" {
+		c.AuthorizationStorePath = DefaultAuthorizationStorePath
+	}
+	if c.AuthorizationPublicKeyPath == "" {
+		c.AuthorizationPublicKeyPath = c.AuthorizationStorePath + "/authorization.pub.pem"
 	}
 	return c
 }

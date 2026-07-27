@@ -8,6 +8,16 @@ venv/
 *.test
 coverage.out
 
+# 
+tmp/
+
+# frontend
+node_modules/
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+*.tsbuildinfo
+
 # demo-client内容
 /demo-client
 
@@ -15,7 +25,9 @@ coverage.out
 # config
 configs/config.yaml
 certs/development/
+authorization/development/
 
 # key管理
 *.key.pem
+*.authz.key.pem
 *.key

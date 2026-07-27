@@ -6,6 +6,7 @@ LOG_DIR="${TMPDIR:-/tmp}/trustmesh-flow-test.$$"
 RUN_LIVE_A2A="${RUN_LIVE_A2A:-0}"
 RUN_ADK_AGENT_A2A="${RUN_ADK_AGENT_A2A:-0}"
 RUN_CERT_A2A="${RUN_CERT_A2A:-0}"
+RUN_AUTHZ_CREDENTIAL_A2A="${RUN_AUTHZ_CREDENTIAL_A2A:-0}"
 
 cd "$ROOT_DIR"
 mkdir -p "$LOG_DIR"
@@ -86,8 +87,10 @@ run_static_checks() {
   require_file "cmd/trustmesh/main.go"
   require_file "cmd/demo-client/main.go"
   require_file "cmd/identity-center/main.go"
+  require_file "cmd/authorization-center/main.go"
   require_file "src/trustmesh/gateway/server.go"
   require_file "src/trustmesh/authorization/authz.go"
+  require_file "agents/common/authorization_credential.py"
   require_file "src/trustmesh/identity/pki.go"
   require_file "agents/research_agent/app.py"
   require_file "agents/finance_agent/app.py"
@@ -95,8 +98,12 @@ run_static_checks() {
   require_file "tests/unit/python/test_agent1.py"
   require_file "tests/e2e/smoke-self.sh"
   require_file "tests/e2e/smoke-cert-self.sh"
+  require_file "tests/e2e/smoke-authorization-credentials.sh"
+  require_file "tests/e2e/authorization_credential_cases.py"
   require_file "tests/e2e/smoke-identity-center.sh"
   require_file "tests/e2e/smoke-identity-rpc-enrollment.sh"
+  require_file "deploy/scripts/init-authorization-keys.sh"
+  require_file "deploy/scripts/export-authorization-public-key.sh"
 
   echo "[static] Running Go tests"
   go test ./...
@@ -229,13 +236,74 @@ run_certificate_a2a_checks() {
   assert_contains "$cert_output" "工资汇总"
 }
 
+# run_authorization_credential_a2a_checks 启用授权凭证申请和 Agent2 验签，验证允许与拒绝路径。
+run_authorization_credential_a2a_checks() {
+  if [[ "$LIVE_STACK_STARTED" == "1" ]]; then
+    echo "RUN_AUTHZ_CREDENTIAL_A2A=1 cannot share an already-started live stack; run it separately from other live checks." >&2
+    exit 1
+  fi
+
+  local pki_store="$LOG_DIR/pki-authz"
+  local authz_store="$LOG_DIR/authorization"
+  local agent1_cert="$pki_store/agents/agent1/agent.cert.pem"
+  echo "[authz-a2a] Preparing temporary PKI and authorization signing keys"
+  go run ./cmd/identity-center init-ca --store "$pki_store" >/dev/null
+  go run ./cmd/identity-center issue-agent \
+    --store "$pki_store" \
+    --agent-id agent1 \
+    --agent-name "研发部门 Agent1" \
+    --department "研发部" \
+    --employee-id E1001 >/dev/null
+  go run ./cmd/identity-center issue-agent \
+    --store "$pki_store" \
+    --agent-id agent2 \
+    --agent-name "财务部门 Agent2" \
+    --department "财务部" >/dev/null
+  go run ./cmd/authorization-center init-keys --store "$authz_store" >/dev/null
+
+  echo "[authz-a2a] Starting Python Agent2 with authorization credential verification"
+  start_service "authz-agent2" env \
+    REQUIRE_AUTHORIZATION_CREDENTIAL=1 \
+    AUTHORIZATION_PUBLIC_KEY="$authz_store/authorization.pub.pem" \
+    deploy/scripts/run-agent2.sh
+  wait_http "http://127.0.0.1:9002/.well-known/agent-card.json" "Agent2"
+
+  echo "[authz-a2a] Starting Go Gateway with authorization-center"
+  start_service "authz-gateway" env \
+    PKI_STORE="$pki_store" \
+    AUTHORIZATION_STORE="$authz_store" \
+    deploy/scripts/run-gateway.sh
+  wait_http "http://127.0.0.1:8080/healthz" "Go Gateway"
+
+  echo "[authz-a2a] Starting Python Agent1 with authorization credential requests"
+  start_service "authz-agent1" env \
+    REQUEST_AUTHORIZATION_CREDENTIAL=1 \
+    AUTHORIZATION_URL="http://127.0.0.1:8080/agents/authorization-center" \
+    AGENT_CERT="$agent1_cert" \
+    deploy/scripts/run-agent1.sh
+  wait_http "http://127.0.0.1:9001/.well-known/agent-card.json" "Agent1"
+  LIVE_STACK_STARTED=1
+
+  GATEWAY_URL="http://127.0.0.1:8080" \
+    AGENT2_URL="http://127.0.0.1:9002" \
+    PKI_STORE="$pki_store" \
+    AUTHORIZATION_STORE="$authz_store" \
+    AGENT_CERT="$agent1_cert" \
+    tests/e2e/smoke-authorization-credentials.sh
+}
+
 require_command go
 require_command curl
 require_command setsid
 require_file ".venv/bin/python"
 
-if [[ "$RUN_CERT_A2A" == "1" && ( "$RUN_LIVE_A2A" == "1" || "$RUN_ADK_AGENT_A2A" == "1" ) ]]; then
-  echo "RUN_CERT_A2A=1 starts a certificate-authenticated live stack; run it separately from RUN_LIVE_A2A/RUN_ADK_AGENT_A2A." >&2
+if [[ "$RUN_CERT_A2A" == "1" && ( "$RUN_LIVE_A2A" == "1" || "$RUN_ADK_AGENT_A2A" == "1" || "$RUN_AUTHZ_CREDENTIAL_A2A" == "1" ) ]]; then
+  echo "RUN_CERT_A2A=1 starts a certificate-authenticated live stack; run it separately from other live checks." >&2
+  exit 1
+fi
+
+if [[ "$RUN_AUTHZ_CREDENTIAL_A2A" == "1" && ( "$RUN_LIVE_A2A" == "1" || "$RUN_ADK_AGENT_A2A" == "1" ) ]]; then
+  echo "RUN_AUTHZ_CREDENTIAL_A2A=1 starts an authorization-credential live stack; run it separately from RUN_LIVE_A2A/RUN_ADK_AGENT_A2A." >&2
   exit 1
 fi
 
@@ -257,6 +325,12 @@ if [[ "$RUN_CERT_A2A" == "1" ]]; then
   run_certificate_a2a_checks
 else
   echo "Skipping certificate-authenticated A2A checks. Run with RUN_CERT_A2A=1 to start the live stack with Agent certificate authentication."
+fi
+
+if [[ "$RUN_AUTHZ_CREDENTIAL_A2A" == "1" ]]; then
+  run_authorization_credential_a2a_checks
+else
+  echo "Skipping authorization-credential A2A checks. Run with RUN_AUTHZ_CREDENTIAL_A2A=1 to start the live stack with credential issuance and verification."
 fi
 
 echo "TrustMesh flow test completed."

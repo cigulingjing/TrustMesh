@@ -14,6 +14,7 @@ from a2a.server.tasks import TaskUpdater
 from a2a.types import TaskState
 
 from agents.common.config import load_local_config
+from agents.common.authorization_credential import AuthorizationCredentialVerifier
 from agents.common.constants import (
     ACTION_QUERY_SALARY,
     AGENT_FINANCE,
@@ -27,6 +28,7 @@ from agents.common.service import build_a2a_app
 
 
 def create_adk_agent(config_path: str = "configs/config.yaml"):
+    """创建财务部门 Agent 的 ADK 模型实例。"""
     config = load_local_config(config_path)
     return build_adk_agent(
         name="agent2_finance",
@@ -41,6 +43,7 @@ def create_adk_agent(config_path: str = "configs/config.yaml"):
 
 
 def create_agent_card(base_url: str = DEFAULT_FINANCE_URL):
+    """构造财务部门 Agent 暴露给 A2A 调用方的能力卡片。"""
     return build_agent_card(
         name="Agent2 财务部门智能体",
         description="封装财务部门工资查询能力，原始工资数据不离开财务域。",
@@ -58,11 +61,23 @@ def create_agent_card(base_url: str = DEFAULT_FINANCE_URL):
 
 
 class FinanceAgentExecutor(AgentExecutor):
-    def __init__(self, config_path: str = "configs/config.yaml"):
-        self.adk_agent = create_adk_agent(config_path)
+    """处理财务工资查询，并在开启时验证授权中心签发的凭证。"""
 
-    # 具体的执行逻辑，Agent接收到请求后执行
+    def __init__(
+        self,
+        config_path: str = "configs/config.yaml",
+        require_authorization_credential: bool = False,
+        authorization_public_key: str = "",
+    ):
+        self.adk_agent = create_adk_agent(config_path)
+        self.credential_verifier: AuthorizationCredentialVerifier | None = None
+        if require_authorization_credential:
+            if not authorization_public_key:
+                raise RuntimeError("authorization public key path is required")
+            self.credential_verifier = AuthorizationCredentialVerifier(authorization_public_key)
+
     async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
+        """执行工资查询前先校验必需 metadata 和可选授权凭证。"""
         await event_queue.enqueue_event(new_task_from_user_message(context.message))
         updater = TaskUpdater(event_queue, context.task_id, context.context_id)
         await updater.start_work(updater.new_agent_message([new_text_part("Processing request...")]))
@@ -78,6 +93,17 @@ class FinanceAgentExecutor(AgentExecutor):
             )
             return
 
+        if self.credential_verifier is not None:
+            verification = self.credential_verifier.verify_salary_query(metadata)
+            if not verification.valid:
+                await updater.failed(
+                    updater.new_agent_message(
+                        [new_text_part("工资查询被拒绝：" + verification.reason)],
+                        metadata={"decision": "deny", "reason": verification.reason},
+                    )
+                )
+                return
+
         allowed, result, result_metadata = query_salary(
             source_employee_id=str(metadata["source_employee_id"]),
             target_employee_id=str(metadata["target_employee_id"]),
@@ -92,15 +118,30 @@ class FinanceAgentExecutor(AgentExecutor):
             await updater.failed(message)
 
     async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
+        """取消正在处理的 A2A 任务。"""
         updater = TaskUpdater(event_queue, context.task_id, context.context_id)
         await updater.cancel(updater.new_agent_message([new_text_part("Task canceled.")]))
 
 
-def create_app(base_url: str = DEFAULT_FINANCE_URL, config_path: str = "configs/config.yaml"):
-    return build_a2a_app(create_agent_card(base_url), FinanceAgentExecutor(config_path))
+def create_app(
+    base_url: str = DEFAULT_FINANCE_URL,
+    config_path: str = "configs/config.yaml",
+    require_authorization_credential: bool = False,
+    authorization_public_key: str = "",
+):
+    """构建财务 Agent 的 ASGI 应用。"""
+    return build_a2a_app(
+        create_agent_card(base_url),
+        FinanceAgentExecutor(
+            config_path,
+            require_authorization_credential=require_authorization_credential,
+            authorization_public_key=authorization_public_key,
+        ),
+    )
 
 
 def _required_metadata_error(metadata: dict[str, Any]) -> str:
+    """返回工资查询请求中首个稳定的拒绝原因。"""
     required = (
         "source_agent_id",
         "source_employee_id",
@@ -118,14 +159,26 @@ def _required_metadata_error(metadata: dict[str, Any]) -> str:
 
 
 def main() -> None:
+    """解析命令行参数并启动财务部门 A2A 服务。"""
     parser = argparse.ArgumentParser(description="Run TrustMesh finance Agent2.")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", default=9002, type=int)
     parser.add_argument("--config", default="configs/config.yaml")
+    parser.add_argument("--require-authorization-credential", action="store_true")
+    parser.add_argument("--authorization-public-key", default="")
     args = parser.parse_args()
 
     base_url = f"http://{args.host}:{args.port}"
-    uvicorn.run(create_app(base_url, args.config), host=args.host, port=args.port)
+    uvicorn.run(
+        create_app(
+            base_url,
+            args.config,
+            require_authorization_credential=args.require_authorization_credential,
+            authorization_public_key=args.authorization_public_key,
+        ),
+        host=args.host,
+        port=args.port,
+    )
 
 
 if __name__ == "__main__":

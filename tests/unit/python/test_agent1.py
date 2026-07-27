@@ -10,8 +10,7 @@ from a2a.helpers.proto_helpers import new_text_part
 from a2a.types import Message, Role, SendMessageRequest, StreamResponse, Task, TaskState, TaskStatus
 
 from agents.research_agent.app import create_app
-from agents.research_agent.app import ResearchAgentExecutor
-from agents.common.constants import AGENT_FINANCE
+from agents.common.constants import AGENT_FINANCE, AUTHORIZATION_CREDENTIAL_METADATA
 from agents.common.protocol import response_text
 
 
@@ -65,6 +64,41 @@ class Agent1Tests(unittest.IsolatedAsyncioTestCase):
         task = body["result"]["task"]
         self.assertEqual(task["status"]["state"], "TASK_STATE_FAILED")
         self.assertIn("salary_query_limited_to_self", task["status"]["message"]["parts"][0]["text"])
+
+    async def test_requested_authorization_credential_is_forwarded_downstream(self):
+        captured = {}
+
+        async def fake_sender(url, text, metadata):
+            captured["metadata"] = metadata
+            return _stream_task(TaskState.TASK_STATE_COMPLETED, "财务返回成功")
+
+        async def fake_credential_requester(metadata):
+            captured["credential_request"] = dict(metadata)
+            return "tm-authz-v1.payload.signature"
+
+        app = create_app(
+            "http://testserver",
+            "http://finance.test",
+            "missing.yaml",
+            sender=fake_sender,
+            request_authorization_credential=True,
+            credential_requester=fake_credential_requester,
+        )
+        body = await _send_agent1_request(
+            app,
+            {
+                "source_employee_id": "E1001",
+                "target_employee_id": "E1001",
+            },
+        )
+
+        task = body["result"]["task"]
+        self.assertEqual(task["status"]["state"], "TASK_STATE_COMPLETED")
+        self.assertEqual(captured["credential_request"]["target_employee_id"], "E1001")
+        self.assertEqual(
+            captured["metadata"][AUTHORIZATION_CREDENTIAL_METADATA],
+            "tm-authz-v1.payload.signature",
+        )
 
 
 def _stream_task(state: TaskState, text: str) -> StreamResponse:

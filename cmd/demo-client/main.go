@@ -14,6 +14,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aclient"
 
+	"trustmesh/src/trustmesh/authorization"
 	"trustmesh/src/trustmesh/identity"
 	"trustmesh/src/trustmesh/models"
 )
@@ -29,6 +30,7 @@ func main() {
 	employeeID := flag.String("employee-id", "", "bound employee id for identity enrollment")
 	keyOut := flag.String("key-out", "", "path for writing the enrollment private key PEM")
 	certOut := flag.String("cert-out", "", "path for writing the enrollment certificate PEM")
+	credentialOut := flag.String("credential-out", "", "path for writing an issued authorization credential")
 	update := flag.Bool("update", false, "allow updating existing Agent identity during enrollment")
 	force := flag.Bool("force", false, "allow overwriting existing Agent key/certificate during enrollment")
 	flag.Parse()
@@ -46,6 +48,16 @@ func main() {
 			CertOut:    *certOut,
 			Update:     *update,
 			Force:      *force,
+		}); err != nil {
+			log.Fatal(err)
+		}
+		return
+	case "issue-credential":
+		if err := runCredentialIssue(ctx, credentialIssueConfig{
+			BaseURL:          *baseURL,
+			AgentCertPath:    *agentCert,
+			TargetEmployeeID: *targetEmployeeID,
+			CredentialOut:    *credentialOut,
 		}); err != nil {
 			log.Fatal(err)
 		}
@@ -108,6 +120,13 @@ type enrollmentConfig struct {
 	CertOut    string
 	Update     bool
 	Force      bool
+}
+
+type credentialIssueConfig struct {
+	BaseURL          string
+	AgentCertPath    string
+	TargetEmployeeID string
+	CredentialOut    string
 }
 
 // runEnrollment 调用身份中心 A2A RPC，并把返回的私钥和证书保存到指定路径。
@@ -192,6 +211,77 @@ func writeEnrollmentFile(path string, data []byte, perm os.FileMode) error {
 		return err
 	}
 	return os.WriteFile(path, data, perm)
+}
+
+// runCredentialIssue 调用授权中心 A2A RPC，并可把返回凭证保存到指定路径。
+func runCredentialIssue(ctx context.Context, cfg credentialIssueConfig) error {
+	if strings.TrimSpace(cfg.AgentCertPath) == "" {
+		return fmt.Errorf("issue-credential requires --agent-cert")
+	}
+	certPEM, err := os.ReadFile(cfg.AgentCertPath)
+	if err != nil {
+		return err
+	}
+	ctx = a2aclient.AttachServiceParams(ctx, a2aclient.ServiceParams{
+		identity.AgentCertificateHeader: []string{base64.StdEncoding.EncodeToString(certPEM)},
+	})
+
+	card := &a2a.AgentCard{
+		Name: "TrustMesh 授权中心",
+		SupportedInterfaces: []*a2a.AgentInterface{
+			a2a.NewAgentInterface(cfg.BaseURL+"/agents/"+models.AgentAuthorizationCenter, a2a.TransportProtocolJSONRPC),
+		},
+	}
+	client, err := a2aclient.NewFromCard(ctx, card)
+	if err != nil {
+		return err
+	}
+	result, err := client.SendMessage(ctx, &a2a.SendMessageRequest{
+		Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("申请授权凭证")),
+		Metadata: map[string]any{
+			authorization.MetadataAuthorizationOperation: authorization.OperationIssueCredential,
+			"subject_agent_id":                           models.AgentResearch,
+			"target_agent_id":                            models.AgentFinance,
+			"target_tool":                                models.ToolSalaryQuery,
+			"action":                                     models.ActionQuerySalary,
+			"target_employee_id":                         cfg.TargetEmployeeID,
+		},
+	})
+	if err != nil {
+		return err
+	}
+	task, ok := result.(*a2a.Task)
+	if !ok {
+		return fmt.Errorf("expected authorization task result, got %T", result)
+	}
+	if task.Status.State != a2a.TaskStateCompleted {
+		return fmt.Errorf("authorization credential issue failed: %s", statusText(task))
+	}
+	meta := map[string]any{}
+	if task.Status.Message != nil {
+		meta = task.Status.Message.Metadata
+	}
+	credential := metadataString(meta, authorization.MetadataAuthorizationCredential)
+	if credential == "" {
+		return fmt.Errorf("authorization response missing credential")
+	}
+	if cfg.CredentialOut != "" {
+		if err := writeEnrollmentFile(cfg.CredentialOut, []byte(credential), 0o600); err != nil {
+			return err
+		}
+	}
+	output := map[string]any{
+		"status":              "AUTHORIZATION_CREDENTIAL_ISSUED",
+		"credential_received": true,
+		"credential_path":     cfg.CredentialOut,
+		"credential":          meta["credential"],
+	}
+	body, err := json.MarshalIndent(output, "", "  ")
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(body))
+	return nil
 }
 
 // statusText 提取 A2A task 当前状态消息文本。

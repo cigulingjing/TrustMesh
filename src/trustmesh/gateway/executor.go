@@ -410,6 +410,9 @@ func safeMetadata(meta map[string]any) map[string]any {
 
 func isSensitiveMetadataKey(key string) bool {
 	normalized := strings.ToLower(strings.ReplaceAll(key, "-", "_"))
+	if normalized == authorization.MetadataAuthorizationCredential {
+		return false
+	}
 	for _, fragment := range []string{
 		"api_key",
 		"apikey",

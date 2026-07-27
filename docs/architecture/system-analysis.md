@@ -15,9 +15,9 @@
 | 研发人员 | 原始业务用户，发起工资查询请求 |
 | Go 平台网关 | 统一外部入口，负责 Agent 注册表、网关层授权、A2A 路由和审计日志 |
 | 身份认证中心 | 维护本地 CA、Agent 身份注册信息、证书签发记录和证书状态 |
-| 授权中心 | 根据 AgentID、目标 Agent、目标能力和 action 进行网关层授权判定 |
-| Agent1 | Python ADK 风格研发部门智能体，代表研发人员发起跨部门 A2A 请求 |
-| Agent2 | Python ADK 风格财务部门智能体，封装工资查询能力 |
+| 授权中心 | 根据 AgentID、目标 Agent、目标能力、action 和数据范围签发短期授权凭证 |
+| Agent1 | Python ADK 风格研发部门智能体，代表研发人员发起跨部门 A2A 请求，并可向授权中心申请凭证 |
+| Agent2 | Python ADK 风格财务部门智能体，封装工资查询能力，并可在工具执行前验证授权凭证 |
 | 工资查询工具 | Agent2 内部工具，只能在数据级规则通过后访问工资数据 |
 | 财务数据域 | 保存工资原始数据，数据不离开财务部门边界 |
 
@@ -27,7 +27,8 @@
 
 1. 身份层：证书用于证明 Agent 身份，证书不承载业务权限。
 2. 网关层：Go 网关判断 Agent1 是否可以访问 Agent2 的 `query_salary` 能力。
-3. 数据级：Agent2 判断 `source_employee_id` 是否等于 `target_employee_id`，只允许查询本人数据。
+3. 授权凭证层：Agent1 使用自身证书向授权中心申请短期凭证，Agent2 使用授权中心公钥验签。
+4. 数据级：Agent2 判断 `source_employee_id` 是否等于 `target_employee_id`，只允许查询本人数据。
 
 允许条件如下：
 
@@ -35,7 +36,8 @@
 2. `target_agent_id == agent2`；
 3. Agent1 和 Agent2 状态正常；
 4. 授权中心存在 `agent1 -> agent2 -> query_salary` 的 allow 权限；
-5. `source_employee_id == target_employee_id`。
+5. 启用授权凭证模式时，`authorization_credential` 签名、有效期、subject、target、tool、action 和数据范围均合法；
+6. `source_employee_id == target_employee_id`。
 
 任一条件不满足时，请求失败并记录审计日志。
 
@@ -98,7 +100,68 @@ sequenceDiagram
     GW-->>AG: 返回入网材料
 ```
 
-## 五、流程图
+## 五、授权凭证签发与验签
+
+授权凭证是 `tm-authz-v1.<payload>.<signature>` 形式的短期 compact token。payload 中只包含授权上下文和数据范围，不包含工资金额、原始工资记录、API key 或私钥。授权中心使用本地 ECDSA P-256 私钥签名，Agent2 只需要授权中心公钥即可验证。
+
+当前原型保留兼容开关：Agent2 未开启 `--require-authorization-credential` 时，仍按原有 deterministic metadata 和本人数据规则执行；开启后，缺失、伪造、过期、工具不匹配、action 不匹配和数据范围不匹配都会在工具执行前被拒绝。
+
+```mermaid
+flowchart TD
+    A1[Agent1 研发 Agent] --> REQ[A2A SendMessage<br/>/agents/authorization-center<br/>subject_agent_id=agent1<br/>target_agent_id=agent2<br/>target_tool=salary_query<br/>action=query_salary<br/>target_employee_id=E1001]
+    REQ --> CERT[附带 Agent1 证书<br/>agent_certificate]
+    CERT --> GW[Go Gateway]
+    GW --> AC[Authorization Center]
+    AC --> PKI{校验 Agent1 证书<br/>AgentID 是否匹配}
+    PKI -- 否 --> DENY1[拒绝签发<br/>authorization_credential_unauthenticated]
+    PKI -- 是 --> POLICY{校验权限和数据范围<br/>agent1 -> agent2/salary_query<br/>employee_id=E1001}
+    POLICY -- 否 --> DENY2[拒绝签发<br/>authorization_data_scope_required<br/>或 authorization_credential_data_scope_denied]
+    POLICY -- 是 --> SIGN[授权中心私钥签名<br/>生成短期 credential]
+    SIGN --> TOKEN[返回 authorization_credential<br/>和非敏感 credential summary]
+    TOKEN --> A1
+    A1 --> A2[Agent1 调用 Agent2<br/>metadata 附带 authorization_credential]
+    A2 --> VERIFY{Agent2 使用授权中心公钥验签<br/>检查 expiry/tool/action/data_scope}
+    VERIFY -- 否 --> DENY3[Agent2 拒绝<br/>不调用工资工具]
+    VERIFY -- 是 --> TOOL[调用 salary_query 工具]
+```
+
+### 授权凭证时序
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as 客户端
+    participant GW as Go Gateway
+    participant A1 as Python Agent1
+    participant AC as 授权中心
+    participant PKI as 身份认证中心
+    participant A2 as Python Agent2
+    participant TOOL as 工资查询工具
+
+    C->>GW: A2A SendMessage /agents/agent1<br/>source_employee_id=E1001<br/>target_employee_id=E1001
+    GW->>A1: 路由到 Agent1
+    A1->>GW: A2A SendMessage /agents/authorization-center<br/>附带 Agent1 证书和授权申请 metadata
+    GW->>AC: 调用 authorization-center executor
+    AC->>PKI: 校验 Agent1 证书和 AgentID 绑定
+    PKI-->>AC: certificate_valid
+    AC->>AC: 校验 Agent 权限、目标工具、action 和员工数据范围
+    AC-->>A1: TASK_STATE_COMPLETED<br/>authorization_credential
+    A1->>A2: A2A SendMessage<br/>附带 authorization_credential
+    A2->>A2: 使用授权中心公钥验签并检查声明
+    alt 凭证无效或范围不匹配
+        A2-->>A1: TASK_STATE_FAILED<br/>authorization_credential_* reason
+        A1-->>GW: 传播拒绝结果
+        GW-->>C: TASK_STATE_FAILED
+    else 凭证合法
+        A2->>TOOL: 执行 salary_query
+        TOOL-->>A2: 返回授权范围内工资汇总
+        A2-->>A1: TASK_STATE_COMPLETED
+        A1-->>GW: 返回跨部门协作结果
+        GW-->>C: TASK_STATE_COMPLETED
+    end
+```
+
+## 六、流程图
 
 ```mermaid
 flowchart TD
@@ -116,9 +179,20 @@ flowchart TD
 
     GWD -- 是 --> A1[Python Agent1<br/>研发部门 Agent]
     A1 --> A1C[保留授权上下文<br/>补全 target_agent_id=agent2]
-    A1C --> A2[Python Agent2<br/>财务部门 Agent]
+    A1C --> AUTHZ{是否启用授权凭证}
+    AUTHZ -- 是 --> AR[Agent1 向授权中心申请<br/>authorization_credential]
+    AR --> ARC{凭证是否签发成功}
+    ARC -- 否 --> X3[Agent1 返回失败<br/>记录授权凭证申请失败]
+    ARC -- 是 --> A2C[Agent1 携带 authorization_credential<br/>调用 Agent2]
+    AUTHZ -- 否 --> A2[Python Agent2<br/>财务部门 Agent]
+    A2C --> A2
 
-    A2 --> D{数据级规则<br/>source_employee_id == target_employee_id}
+    A2 --> VC{Agent2 是否要求凭证}
+    VC -- 是 --> VK{验签/有效期/工具/action/数据范围是否通过}
+    VK -- 否 --> X4[Agent2 返回拒绝<br/>authorization_credential_*]
+    VC -- 否 --> D
+    VK -- 是 --> D
+
     D -- 否 --> X2[Agent2 返回拒绝<br/>reason=salary_query_limited_to_self]
     X2 --> A1D[Agent1 传播下游拒绝]
     A1D --> GWDENY[Go 网关返回失败<br/>记录 deny 审计]
@@ -132,7 +206,7 @@ flowchart TD
     GWOK --> U
 ```
 
-## 六、时序图
+## 七、时序图
 
 ```mermaid
 sequenceDiagram
@@ -195,7 +269,7 @@ sequenceDiagram
     end
 ```
 
-## 七、验证目标
+## 八、验证目标
 
 通过该场景需要验证以下能力：
 
@@ -204,10 +278,12 @@ sequenceDiagram
 3. 证书只携带身份，不携带业务权限；
 4. 权限由授权中心集中管理，而不是写入证书；
 5. Go 网关可以在远程 A2A 路由前完成证书认证和确定性授权；
-6. Agent1 可以通过 A2A 调用 Agent2；
-7. Agent2 可以执行本人数据访问规则；
-8. 财务原始数据不进入 Go 网关；
-9. 成功访问、身份认证失败、业务拒绝和下游失败均可被审计追踪；
-10. `configs/config.yaml` 中的私钥、API key、token 等敏感信息只在本地运行时读取，不进入提示词、Agent Card、审计日志或 HTTP 响应。
-11. Agent 入网 RPC 可以返回新生成的 Agent 私钥和证书，用于验证“Agent 主动申请身份材料”的路径。
-12. 除入网 RPC 外，`certs/development/` 中的 CA 私钥和 Agent 私钥不进入普通 HTTP 管理响应、Agent Card、审计日志或模型可见上下文。
+6. Agent1 可以通过 A2A 调用授权中心申请短期授权凭证；
+7. Agent1 可以将授权凭证作为 A2A metadata 传递给 Agent2；
+8. Agent2 可以使用授权中心公钥验证凭证签名、有效期、目标工具、action 和数据范围；
+9. Agent2 可以执行本人数据访问规则；
+10. 财务原始数据不进入 Go 网关；
+11. 成功访问、身份认证失败、凭证验证失败、业务拒绝和下游失败均可被审计追踪；
+12. `configs/config.yaml` 中的私钥、API key、token 等敏感信息只在本地运行时读取，不进入提示词、Agent Card、审计日志或 HTTP 响应。
+13. Agent 入网 RPC 可以返回新生成的 Agent 私钥和证书，用于验证“Agent 主动申请身份材料”的路径。
+14. 除入网 RPC 外，`certs/development/` 中的 CA 私钥、Agent 私钥和授权中心签名私钥不进入普通 HTTP 管理响应、Agent Card、审计日志或模型可见上下文。

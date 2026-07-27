@@ -85,3 +85,29 @@ func NewIdentityCenterAgentCard(baseURL string) *a2a.AgentCard {
 		},
 	}
 }
+
+// NewAuthorizationCenterAgentCard 创建授权中心的 A2A 凭证签发接口 Agent Card。
+func NewAuthorizationCenterAgentCard(baseURL string) *a2a.AgentCard {
+	return &a2a.AgentCard{
+		Name:               "TrustMesh 授权中心",
+		Description:        "为已认证 Agent 签发可验证的工具和数据访问授权凭证。",
+		Version:            "0.1.0",
+		DefaultInputModes:  []string{textPlain},
+		DefaultOutputModes: []string{textPlain},
+		Capabilities:       a2a.AgentCapabilities{Streaming: false, ExtendedAgentCard: false},
+		SupportedInterfaces: []*a2a.AgentInterface{
+			a2a.NewAgentInterface(baseURL+"/agents/"+models.AgentAuthorizationCenter, a2a.TransportProtocolJSONRPC),
+		},
+		Skills: []a2a.AgentSkill{
+			{
+				ID:          models.ToolAuthorizationCredentialIssue,
+				Name:        "授权凭证签发",
+				Description: "根据 Agent 身份、目标工具和数据范围签发短期授权凭证。",
+				InputModes:  []string{textPlain},
+				OutputModes: []string{textPlain},
+				Tags:        []string{"authorization", "credential", "policy"},
+				Examples:    []string{"申请访问财务 Agent 工资查询工具的授权凭证"},
+			},
+		},
+	}
+}

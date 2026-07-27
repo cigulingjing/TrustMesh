@@ -111,6 +111,8 @@ def redact(value: Any) -> Any:
 
 def is_sensitive_key(key: str) -> bool:
     normalized = key.lower().replace("-", "_")
+    if normalized in {"authorization_credential", "agent_certificate", "agent_certificate_pem"}:
+        return False
     return any(fragment in normalized for fragment in SENSITIVE_KEY_FRAGMENTS)
 
 
